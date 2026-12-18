@@ -108,7 +108,8 @@ func (r *Reporter) Build(from, to time.Time) string {
 	pass := r.ops.Sum("bridge", "passthrough", from, to)
 	failed := r.ops.Sum("bridge", "untranslated", from, to)
 	local := r.ops.Sum("bridge", "localcopies", from, to)
-	fmt.Fprintf(&b, "СООБЩЕНИЯ\n  Переслано всего: %d\n  Без перевода (эмодзи, ссылки, код): %d\n  Не удалось перевести (ушли как есть): %d\n  Переводов на местный язык (чужие языки): %d\n\n", msgs, pass, failed, local)
+	fmt.Fprintf(&b, "СООБЩЕНИЯ\n  Переслано всего: %d\n  Без перевода (эмодзи, ссылки, код): %d\n  Не удалось перевести (ушли как есть): %d\n  Переводов на местный язык (чужие языки): %d\n  Объявлено бесплатных игр: %d\n\n",
+		msgs, pass, failed, local, r.ops.Sum("freegames", "posted", from, to))
 
 	// --- Usage per provider
 	quota := map[string][2]int64{}

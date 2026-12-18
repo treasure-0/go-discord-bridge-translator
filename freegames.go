@@ -1,0 +1,514 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bwmarrin/discordgo"
+)
+
+// Free-games announcer: checks the Epic Games Store and Steam giveaways a few
+// times a day and posts every new free-to-keep game once to a Discord channel,
+// pinging @everyone.
+//
+// Sources:
+//   - Epic: the store's own free-games endpoint (current and upcoming giveaways)
+//   - Steam: GamerPower's giveaways API (free-to-keep Steam games). Its terms
+//     require a link back to GamerPower.com, which every Steam post includes.
+
+// FreeGame is one giveaway, normalized across sources.
+type FreeGame struct {
+	Key         string // unique per giveaway (source + id + window)
+	Store       string // "Epic Games Store" / "Steam"
+	Title       string
+	Description string
+	URL         string
+	Image       string
+	WorthText   string // original price, e.g. "€19.99"; "" if unknown
+	Start, End  time.Time
+	Source      string // attribution line for the embed
+}
+
+type FreeGamesConfig struct {
+	ChannelID string
+	Country   string // Epic store country (prices, availability)
+	Interval  time.Duration
+}
+
+type FreeGames struct {
+	s    *discordgo.Session
+	cfg  FreeGamesConfig
+	http *http.Client
+	path string
+
+	epicURL, gamerPowerURL string
+
+	mu     sync.Mutex
+	posted map[string]time.Time // giveaway key -> giveaway end (or post time if unknown)
+}
+
+func NewFreeGames(s *discordgo.Session, cfg FreeGamesConfig, dataDir string) (*FreeGames, error) {
+	f := &FreeGames{
+		s: s, cfg: cfg,
+		http:          &http.Client{Timeout: 20 * time.Second},
+		path:          dataDir + "/freegames.json",
+		epicURL:       "https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions",
+		gamerPowerURL: "https://www.gamerpower.com/api/giveaways?platform=steam&type=game",
+		posted:        map[string]time.Time{},
+	}
+	raw, err := os.ReadFile(f.path)
+	if err == nil {
+		if err := json.Unmarshal(raw, &f.posted); err != nil {
+			return nil, fmt.Errorf("freegames state: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return f, nil
+}
+
+// Run checks shortly after start and then every Interval.
+func (f *FreeGames) Run(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(30 * time.Second): // let the gateway connect first
+	}
+	f.check(ctx)
+	t := time.NewTicker(f.cfg.Interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			f.check(ctx)
+		}
+	}
+}
+
+func (f *FreeGames) check(ctx context.Context) {
+	now := time.Now()
+	var current, upcoming []FreeGame
+
+	epicNow, epicNext, err := f.fetchEpic(ctx, now)
+	if err != nil {
+		recordError("бесплатные игры, Epic: %v", err)
+	}
+	current = append(current, epicNow...)
+	upcoming = epicNext
+
+	steam, err := f.fetchSteam(ctx, now)
+	if err != nil {
+		recordError("бесплатные игры, Steam (GamerPower): %v", err)
+	}
+	current = append(current, steam...)
+
+	fresh := f.unposted(current)
+	if len(fresh) == 0 {
+		return
+	}
+	if err := f.post(fresh, upcoming); err != nil {
+		recordError("публикация бесплатных игр в канал %s: %v", f.cfg.ChannelID, err)
+		return
+	}
+	f.markPosted(fresh, now)
+	ops.Add("freegames", "posted", int64(len(fresh)))
+}
+
+func (f *FreeGames) unposted(games []FreeGame) []FreeGame {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []FreeGame
+	seen := map[string]bool{}
+	for _, g := range games {
+		if _, done := f.posted[g.Key]; !done && !seen[g.Key] {
+			out = append(out, g)
+			seen[g.Key] = true
+		}
+	}
+	return out
+}
+
+func (f *FreeGames) markPosted(games []FreeGame, now time.Time) {
+	f.mu.Lock()
+	for _, g := range games {
+		until := g.End
+		if until.IsZero() {
+			until = now.Add(30 * 24 * time.Hour) // unknown end: remember for a month
+		}
+		f.posted[g.Key] = until
+	}
+	// Forget giveaways that ended over a week ago.
+	for k, until := range f.posted {
+		if now.Sub(until) > 7*24*time.Hour {
+			delete(f.posted, k)
+		}
+	}
+	raw, _ := json.Marshal(f.posted)
+	f.mu.Unlock()
+	tmp := f.path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
+		_ = os.Rename(tmp, f.path)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Discord message
+// ---------------------------------------------------------------------------
+
+const maxEmbeds = 10 // Discord's limit per message
+
+func (f *FreeGames) post(games []FreeGame, upcoming []FreeGame) error {
+	sort.SliceStable(games, func(i, j int) bool { return games[i].Store < games[j].Store })
+	for len(games) > 0 {
+		n := min(len(games), maxEmbeds)
+		batch := games[:n]
+		games = games[n:]
+
+		embeds := make([]*discordgo.MessageEmbed, 0, maxEmbeds)
+		for _, g := range batch {
+			embeds = append(embeds, gameEmbed(g))
+		}
+		hasEpic := false
+		for _, g := range batch {
+			hasEpic = hasEpic || g.Store == storeEpic
+		}
+		if hasEpic && len(upcoming) > 0 && len(embeds) < maxEmbeds {
+			embeds = append(embeds, upcomingEmbed(upcoming))
+		}
+		_, err := f.s.ChannelMessageSendComplex(f.cfg.ChannelID, &discordgo.MessageSend{
+			Content: freeGamesHeadline(batch),
+			Embeds:  embeds,
+			AllowedMentions: &discordgo.MessageAllowedMentions{
+				Parse: []discordgo.AllowedMentionType{discordgo.AllowedMentionTypeEveryone},
+			},
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func freeGamesHeadline(games []FreeGame) string {
+	if len(games) == 1 {
+		return "@everyone 🎮 **Новая бесплатная игра! / New free game!**"
+	}
+	return fmt.Sprintf("@everyone 🎮 **Новые бесплатные игры (%d)! / New free games (%d)!**", len(games), len(games))
+}
+
+const (
+	storeEpic  = "Epic Games Store"
+	storeSteam = "Steam"
+)
+
+func gameEmbed(g FreeGame) *discordgo.MessageEmbed {
+	color := 0x2A2A2A // Epic
+	if g.Store == storeSteam {
+		color = 0x1B2838
+	}
+	price := "**Бесплатно / Free**"
+	if g.WorthText != "" {
+		price = "~~" + g.WorthText + "~~ → **Бесплатно / Free**"
+	}
+	fields := []*discordgo.MessageEmbedField{
+		{Name: "Магазин / Store", Value: g.Store, Inline: true},
+		{Name: "Цена / Price", Value: price, Inline: true},
+	}
+	until := "Пока не закончится / While it lasts"
+	if !g.End.IsZero() {
+		until = fmt.Sprintf("<t:%d:f> (<t:%d:R>)", g.End.Unix(), g.End.Unix()) // shown in each reader's time zone
+	}
+	fields = append(fields, &discordgo.MessageEmbedField{Name: "Забрать до / Claim until", Value: until})
+	desc := truncate(strings.TrimSpace(g.Description), 300)
+	if g.Source != "" {
+		desc = strings.TrimSpace(desc + "\n\n-# " + g.Source)
+	}
+	e := &discordgo.MessageEmbed{
+		Title:       truncate(g.Title, 250),
+		URL:         g.URL,
+		Description: desc,
+		Color:       color,
+		Fields:      fields,
+	}
+	if g.Image != "" {
+		e.Image = &discordgo.MessageEmbedImage{URL: g.Image}
+	}
+	return e
+}
+
+func upcomingEmbed(games []FreeGame) *discordgo.MessageEmbed {
+	var b strings.Builder
+	for i, g := range games {
+		if i == 5 {
+			break
+		}
+		if g.URL != "" {
+			fmt.Fprintf(&b, "• [%s](%s)", escapeMarkdown(g.Title), g.URL)
+		} else {
+			fmt.Fprintf(&b, "• %s", escapeMarkdown(g.Title))
+		}
+		if !g.Start.IsZero() {
+			fmt.Fprintf(&b, " — <t:%d:R>", g.Start.Unix())
+		}
+		b.WriteString("\n")
+	}
+	return &discordgo.MessageEmbed{
+		Title:       "⏳ Скоро бесплатно в Epic / Coming soon on Epic",
+		Description: b.String(),
+		Color:       0x555555,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Epic Games Store
+// ---------------------------------------------------------------------------
+
+type epicResponse struct {
+	Data struct {
+		Catalog struct {
+			SearchStore struct {
+				Elements []epicElement `json:"elements"`
+			} `json:"searchStore"`
+		} `json:"Catalog"`
+	} `json:"data"`
+}
+
+type epicElement struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	ProductSlug string `json:"productSlug"`
+	URLSlug     string `json:"urlSlug"`
+	KeyImages   []struct {
+		Type string `json:"type"`
+		URL  string `json:"url"`
+	} `json:"keyImages"`
+	CatalogNs struct {
+		Mappings []epicMapping `json:"mappings"`
+	} `json:"catalogNs"`
+	OfferMappings []epicMapping `json:"offerMappings"`
+	Price         struct {
+		TotalPrice struct {
+			OriginalPrice int `json:"originalPrice"`
+			DiscountPrice int `json:"discountPrice"`
+			FmtPrice      struct {
+				OriginalPrice string `json:"originalPrice"`
+			} `json:"fmtPrice"`
+		} `json:"totalPrice"`
+	} `json:"price"`
+	Promotions *struct {
+		PromotionalOffers         []epicOfferGroup `json:"promotionalOffers"`
+		UpcomingPromotionalOffers []epicOfferGroup `json:"upcomingPromotionalOffers"`
+	} `json:"promotions"`
+}
+
+type epicMapping struct {
+	PageSlug string `json:"pageSlug"`
+	PageType string `json:"pageType"`
+}
+
+type epicOfferGroup struct {
+	PromotionalOffers []struct {
+		StartDate       time.Time `json:"startDate"`
+		EndDate         time.Time `json:"endDate"`
+		DiscountSetting struct {
+			DiscountPercentage int `json:"discountPercentage"`
+		} `json:"discountSetting"`
+	} `json:"promotionalOffers"`
+}
+
+func (f *FreeGames) fetchEpic(ctx context.Context, now time.Time) (current, upcoming []FreeGame, err error) {
+	q := url.Values{"locale": {"en-US"}, "country": {f.cfg.Country}, "allowCountries": {f.cfg.Country}}
+	var resp epicResponse
+	if err := f.getJSON(ctx, f.epicURL+"?"+q.Encode(), &resp); err != nil {
+		return nil, nil, err
+	}
+	current, upcoming = parseEpic(resp, now)
+	return current, upcoming, nil
+}
+
+// parseEpic picks games that are free right now (an active promotion that makes
+// the price 0) and games that will be free soon. In Epic's data a free
+// giveaway has discountPercentage 0, i.e. "pay 0% of the price".
+func parseEpic(resp epicResponse, now time.Time) (current, upcoming []FreeGame) {
+	for _, el := range resp.Data.Catalog.SearchStore.Elements {
+		if el.Promotions == nil || strings.Contains(strings.ToLower(el.Title), "mystery game") {
+			continue
+		}
+		g := FreeGame{
+			Store:       storeEpic,
+			Title:       el.Title,
+			Description: el.Description,
+			URL:         epicLink(el),
+			Image:       epicImage(el),
+		}
+		if el.Price.TotalPrice.OriginalPrice > 0 {
+			g.WorthText = el.Price.TotalPrice.FmtPrice.OriginalPrice
+		}
+		for _, grp := range el.Promotions.PromotionalOffers {
+			for _, o := range grp.PromotionalOffers {
+				free := o.DiscountSetting.DiscountPercentage == 0 || el.Price.TotalPrice.DiscountPrice == 0
+				if free && !now.Before(o.StartDate) && now.Before(o.EndDate) {
+					c := g
+					c.Start, c.End = o.StartDate, o.EndDate
+					c.Key = "epic:" + el.ID + ":" + o.StartDate.UTC().Format(time.RFC3339)
+					current = append(current, c)
+				}
+			}
+		}
+		for _, grp := range el.Promotions.UpcomingPromotionalOffers {
+			for _, o := range grp.PromotionalOffers {
+				if o.DiscountSetting.DiscountPercentage == 0 && o.StartDate.After(now) {
+					c := g
+					c.Start, c.End = o.StartDate, o.EndDate
+					upcoming = append(upcoming, c)
+				}
+			}
+		}
+	}
+	sort.Slice(upcoming, func(i, j int) bool { return upcoming[i].Start.Before(upcoming[j].Start) })
+	return current, upcoming
+}
+
+func epicLink(el epicElement) string {
+	slug := ""
+	for _, m := range append(el.CatalogNs.Mappings, el.OfferMappings...) {
+		if m.PageSlug != "" && (m.PageType == "productHome" || slug == "") {
+			slug = m.PageSlug
+			if m.PageType == "productHome" {
+				break
+			}
+		}
+	}
+	if slug == "" {
+		slug = strings.TrimSuffix(el.ProductSlug, "/home")
+	}
+	if slug == "" || slug == "[]" {
+		return "https://store.epicgames.com/free-games"
+	}
+	return "https://store.epicgames.com/p/" + slug
+}
+
+func epicImage(el epicElement) string {
+	prefer := []string{"OfferImageWide", "DieselStoreFrontWide", "featuredMedia", "Thumbnail", "OfferImageTall"}
+	for _, t := range prefer {
+		for _, img := range el.KeyImages {
+			if img.Type == t && strings.HasPrefix(img.URL, "http") {
+				return img.URL
+			}
+		}
+	}
+	return ""
+}
+
+// ---------------------------------------------------------------------------
+// Steam (via GamerPower)
+// ---------------------------------------------------------------------------
+
+type gamerPowerGiveaway struct {
+	ID          int    `json:"id"`
+	Title       string `json:"title"`
+	Worth       string `json:"worth"`
+	Image       string `json:"image"`
+	Description string `json:"description"`
+	OpenURL     string `json:"open_giveaway_url"`
+	PageURL     string `json:"gamerpower_url"`
+	Type        string `json:"type"`
+	Platforms   string `json:"platforms"`
+	EndDate     string `json:"end_date"`
+	Status      string `json:"status"`
+}
+
+var giveawaySuffixRe = regexp.MustCompile(`(?i)\s*(\((steam|pc)\)\s*)*(giveaway|free)?\s*$`)
+
+func (f *FreeGames) fetchSteam(ctx context.Context, now time.Time) ([]FreeGame, error) {
+	var list []gamerPowerGiveaway
+	if err := f.getJSON(ctx, f.gamerPowerURL, &list); err != nil {
+		return nil, err
+	}
+	return parseGamerPower(list, now), nil
+}
+
+func parseGamerPower(list []gamerPowerGiveaway, now time.Time) []FreeGame {
+	var out []FreeGame
+	for _, g := range list {
+		if !strings.EqualFold(g.Status, "active") || !strings.EqualFold(g.Type, "game") ||
+			!strings.Contains(strings.ToLower(g.Platforms), "steam") {
+			continue
+		}
+		end := parseGamerPowerDate(g.EndDate)
+		if !end.IsZero() && end.Before(now) {
+			continue
+		}
+		link := g.OpenURL
+		if link == "" {
+			link = g.PageURL
+		}
+		worth := g.Worth
+		if strings.EqualFold(worth, "N/A") || worth == "$0.00" {
+			worth = ""
+		}
+		out = append(out, FreeGame{
+			Key:         "gp:" + strconv.Itoa(g.ID),
+			Store:       storeSteam,
+			Title:       strings.TrimSpace(giveawaySuffixRe.ReplaceAllString(g.Title, "")),
+			Description: g.Description,
+			URL:         link,
+			Image:       g.Image,
+			WorthText:   worth,
+			End:         end,
+			Source:      "Данные о раздаче / Giveaway data: [GamerPower.com](https://www.gamerpower.com)",
+		})
+	}
+	return out
+}
+
+// GamerPower dates look like "2026-12-25 23:59:00" (or "N/A").
+func parseGamerPowerDate(s string) time.Time {
+	t, err := time.Parse("2006-01-02 15:04:05", strings.TrimSpace(s))
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// ---------------------------------------------------------------------------
+
+func (f *FreeGames) getJSON(ctx context.Context, u string, v any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "Treasure_Bot/1.0 (+https://github.com/treasure-0/go-discord-bridge-translator)")
+	req.Header.Set("Accept", "application/json")
+	resp, err := f.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return err
+	}
+	switch {
+	case resp.StatusCode == http.StatusCreated && strings.Contains(u, "gamerpower"):
+		return nil // GamerPower: 201 = no active giveaways
+	case resp.StatusCode != http.StatusOK:
+		return fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return json.Unmarshal(data, v)
+}

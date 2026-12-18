@@ -38,6 +38,10 @@ type Config struct {
 	ReportTime     string // daily report, "09:00"
 	ReportTZ       string
 	DataDir        string
+
+	FreeGamesChannel  string        // channel for free-game announcements; empty = off
+	FreeGamesCountry  string        // Epic store country
+	FreeGamesInterval time.Duration // how often to check
 }
 
 func loadConfig() Config {
@@ -61,6 +65,10 @@ func loadConfig() Config {
 		ReportTime:     envOr("REPORT_TIME", "09:00"),
 		ReportTZ:       envOr("REPORT_TZ", "Europe/Berlin"),
 		DataDir:        envOr("DATA_DIR", "data"),
+
+		FreeGamesChannel:  os.Getenv("FREEGAMES_CHANNEL_ID"),
+		FreeGamesCountry:  envOr("FREEGAMES_COUNTRY", "DE"),
+		FreeGamesInterval: envDuration("FREEGAMES_INTERVAL", 3*time.Hour),
 	}
 	if cfg.DiscordToken == "" || cfg.ChannelRU == "" || cfg.ChannelINT == "" {
 		log.Fatal("config: DISCORD_TOKEN, CHANNEL_RU and CHANNEL_INT are required")
@@ -71,6 +79,17 @@ func loadConfig() Config {
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return def
+}
+
+func envDuration(key string, def time.Duration) time.Duration {
+	if v := os.Getenv(key); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 10*time.Minute {
+			log.Fatalf("config: %s must be a duration of at least 10m, like 3h", key)
+		}
+		return d
 	}
 	return def
 }
@@ -185,6 +204,16 @@ func main() {
 
 	go notifier.WatchQuotas(ctx, quotas, cfg.QuotaWarnPct, 30*time.Minute)
 	go WatchServer(ctx)
+	if cfg.FreeGamesChannel != "" {
+		fg, err := NewFreeGames(dg, FreeGamesConfig{
+			ChannelID: cfg.FreeGamesChannel, Country: cfg.FreeGamesCountry, Interval: cfg.FreeGamesInterval,
+		}, cfg.DataDir)
+		if err != nil {
+			log.Fatalf("free games: %v", err)
+		}
+		go fg.Run(ctx)
+		log.Printf("free-games announcer: channel %s, every %s", cfg.FreeGamesChannel, cfg.FreeGamesInterval)
+	}
 	if notifier.Enabled() {
 		rep, err := NewReporter(notifier, ops, quotas, names, cfg.ReportTZ, cfg.ReportTime)
 		if err != nil {

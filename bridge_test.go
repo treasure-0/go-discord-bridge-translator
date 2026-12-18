@@ -490,3 +490,116 @@ func TestGroqRetriesLeftoverWords(t *testing.T) {
 		t.Fatalf("got %+v %v calls=%d", res, err, calls)
 	}
 }
+
+const epicSample = `{"data":{"Catalog":{"searchStore":{"elements":[
+ {"id":"g1","title":"Shogun Showdown","description":"Roguelike","productSlug":"shogun-showdown",
+  "keyImages":[{"type":"Thumbnail","url":"https://img/t.jpg"},{"type":"OfferImageWide","url":"https://img/w.jpg"}],
+  "catalogNs":{"mappings":[{"pageSlug":"shogun-showdown-1a2b","pageType":"productHome"}]},
+  "price":{"totalPrice":{"originalPrice":1499,"discountPrice":0,"fmtPrice":{"originalPrice":"€14.99"}}},
+  "promotions":{"promotionalOffers":[{"promotionalOffers":[{"startDate":"2026-12-17T16:00:00.000Z","endDate":"2026-12-24T16:00:00.000Z","discountSetting":{"discountPercentage":0}}]}],"upcomingPromotionalOffers":[]}},
+ {"id":"g2","title":"Discounted Game","productSlug":"disc",
+  "price":{"totalPrice":{"originalPrice":3999,"discountPrice":799,"fmtPrice":{"originalPrice":"€39.99"}}},
+  "promotions":{"promotionalOffers":[{"promotionalOffers":[{"startDate":"2026-12-10T16:00:00.000Z","endDate":"2026-12-24T16:00:00.000Z","discountSetting":{"discountPercentage":20}}]}],"upcomingPromotionalOffers":[]}},
+ {"id":"g3","title":"Next Week Game","productSlug":"next-week/home",
+  "price":{"totalPrice":{"originalPrice":2999,"discountPrice":2999,"fmtPrice":{"originalPrice":"€29.99"}}},
+  "promotions":{"promotionalOffers":[],"upcomingPromotionalOffers":[{"promotionalOffers":[{"startDate":"2026-12-24T16:00:00.000Z","endDate":"2026-12-31T16:00:00.000Z","discountSetting":{"discountPercentage":0}}]}]}},
+ {"id":"g4","title":"Mystery Game 2","productSlug":"[]","price":{"totalPrice":{"originalPrice":0,"discountPrice":0}},
+  "promotions":{"promotionalOffers":[{"promotionalOffers":[{"startDate":"2026-12-17T16:00:00.000Z","endDate":"2026-12-24T16:00:00.000Z","discountSetting":{"discountPercentage":0}}]}]}},
+ {"id":"g5","title":"No Promo","promotions":null}
+]}}}}`
+
+func TestParseEpic(t *testing.T) {
+	var resp epicResponse
+	if err := json.Unmarshal([]byte(epicSample), &resp); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 18, 21, 0, 0, 0, time.UTC)
+	cur, next := parseEpic(resp, now)
+	if len(cur) != 1 || cur[0].Title != "Shogun Showdown" {
+		t.Fatalf("current: %+v", cur)
+	}
+	g := cur[0]
+	if g.URL != "https://store.epicgames.com/p/shogun-showdown-1a2b" || g.Image != "https://img/w.jpg" || g.WorthText != "€14.99" ||
+		g.End.Format("2006-01-02") != "2026-12-24" || !strings.HasPrefix(g.Key, "epic:g1:") {
+		t.Fatalf("game: %+v", g)
+	}
+	if len(next) != 1 || next[0].Title != "Next Week Game" || next[0].URL != "https://store.epicgames.com/p/next-week" {
+		t.Fatalf("upcoming: %+v", next)
+	}
+}
+
+func TestParseGamerPower(t *testing.T) {
+	list := []gamerPowerGiveaway{
+		{ID: 7, Title: "Cool Game (Steam) Giveaway", Worth: "$9.99", Type: "Game", Platforms: "PC, Steam", Status: "Active",
+			EndDate: "2026-12-25 23:59:00", OpenURL: "https://www.gamerpower.com/open/cool-game", Image: "https://img/c.jpg"},
+		{ID: 8, Title: "Old Game", Type: "Game", Platforms: "PC, Steam", Status: "Active", EndDate: "2026-12-01 00:00:00"},
+		{ID: 9, Title: "Some DLC", Type: "DLC", Platforms: "PC, Steam", Status: "Active"},
+		{ID: 10, Title: "GOG thing", Type: "Game", Platforms: "PC, GOG", Status: "Active"},
+		{ID: 11, Title: "Endless (Steam)", Worth: "N/A", Type: "Game", Platforms: "Steam", Status: "Active", EndDate: "N/A"},
+	}
+	got := parseGamerPower(list, time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC))
+	if len(got) != 2 {
+		t.Fatalf("got %d: %+v", len(got), got)
+	}
+	if got[0].Title != "Cool Game" || got[0].WorthText != "$9.99" || got[0].Key != "gp:7" || got[0].End.Day() != 25 {
+		t.Fatalf("first: %+v", got[0])
+	}
+	if got[1].Title != "Endless" || got[1].WorthText != "" || !got[1].End.IsZero() {
+		t.Fatalf("second: %+v", got[1])
+	}
+	if !strings.Contains(got[0].Source, "gamerpower.com") {
+		t.Fatal("GamerPower attribution is required")
+	}
+}
+
+func TestFreeGamesCheckPostsOnceWithEveryone(t *testing.T) {
+	epic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(strings.ReplaceAll(strings.ReplaceAll(epicSample, "2026-12-17T16", time.Now().Add(-time.Hour).UTC().Format("2006-01-02T15")),
+			"2026-12-24T16", time.Now().Add(48*time.Hour).UTC().Format("2006-01-02T15"))))
+	}))
+	defer epic.Close()
+	gp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusCreated) }))
+	defer gp.Close()
+
+	var posts []map[string]any
+	discord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		posts = append(posts, body)
+		w.Write([]byte(`{"id":"1"}`))
+	}))
+	defer discord.Close()
+	oldAPI := discordgo.EndpointAPI
+	discordgo.EndpointChannels = discord.URL + "/channels/"
+	defer func() { discordgo.EndpointChannels = oldAPI + "channels/" }()
+
+	s, _ := discordgo.New("Bot x")
+	f, err := NewFreeGames(s, FreeGamesConfig{ChannelID: "c1", Country: "DE", Interval: time.Hour}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.epicURL, f.gamerPowerURL = epic.URL, gp.URL
+	f.check(context.Background())
+	f.check(context.Background()) // second check must not repost
+	if len(posts) != 1 {
+		t.Fatalf("expected exactly one post, got %d", len(posts))
+	}
+	p := posts[0]
+	if !strings.HasPrefix(p["content"].(string), "@everyone") {
+		t.Fatalf("content: %v", p["content"])
+	}
+	am := p["allowed_mentions"].(map[string]any)["parse"].([]any)
+	if len(am) != 1 || am[0] != "everyone" {
+		t.Fatalf("allowed mentions: %v", am)
+	}
+	if n := len(p["embeds"].([]any)); n != 2 { // Shogun Showdown + "coming soon"
+		t.Fatalf("embeds: %d", n)
+	}
+	// State survives a restart.
+	f2, _ := NewFreeGames(s, FreeGamesConfig{ChannelID: "c1", Country: "DE", Interval: time.Hour}, f.path[:strings.LastIndex(f.path, "/")])
+	f2.epicURL, f2.gamerPowerURL = epic.URL, gp.URL
+	f2.check(context.Background())
+	if len(posts) != 1 {
+		t.Fatal("restart must not repost")
+	}
+}
