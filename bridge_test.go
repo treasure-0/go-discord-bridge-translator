@@ -550,6 +550,20 @@ func TestParseGamerPower(t *testing.T) {
 	if !strings.Contains(got[0].Source, "gamerpower.com") {
 		t.Fatal("GamerPower attribution is required")
 	}
+	for in, want := range map[string]string{
+		"Vampire Party (Steam) Giveaway":      "Vampire Party",
+		"Breathedge (Steam) Key Giveaway":     "Breathedge",
+		"Dwarven Realms (Steam) Key Giveaway": "Dwarven Realms",
+		"Giveaway Simulator (Steam)":          "Giveaway Simulator",
+	} {
+		if got := cleanGiveawayTitle(in); got != want {
+			t.Errorf("cleanGiveawayTitle(%q) = %q, want %q", in, got, want)
+		}
+	}
+	keyed := parseGamerPower([]gamerPowerGiveaway{{ID: 1, Title: "Breathedge (Steam) Key Giveaway", Type: "Game", Platforms: "PC, Steam", Status: "Active"}}, time.Now())
+	if len(keyed) != 1 || !strings.Contains(keyed[0].Description, "ограничено") {
+		t.Fatalf("key giveaway note: %+v", keyed)
+	}
 }
 
 func TestFreeGamesCheckPostsOnceWithEveryone(t *testing.T) {

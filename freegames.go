@@ -433,7 +433,18 @@ type gamerPowerGiveaway struct {
 	Status      string `json:"status"`
 }
 
-var giveawaySuffixRe = regexp.MustCompile(`(?i)\s*(\((steam|pc)\)\s*)*(giveaway|free)?\s*$`)
+var (
+	platformTagRe    = regexp.MustCompile(`(?i)\s*\((steam|pc|steam key)\)`)
+	giveawaySuffixRe = regexp.MustCompile(`(?i)\s*\b(key\s+)?(giveaway|free)\s*$`)
+	keyGiveawayRe    = regexp.MustCompile(`(?i)\bkey\s+giveaway\b|\(steam key\)`)
+)
+
+// cleanGiveawayTitle turns "Breathedge (Steam) Key Giveaway" into "Breathedge".
+func cleanGiveawayTitle(t string) string {
+	t = platformTagRe.ReplaceAllString(t, "")
+	t = giveawaySuffixRe.ReplaceAllString(t, "")
+	return strings.TrimSpace(t)
+}
 
 func (f *FreeGames) fetchSteam(ctx context.Context, now time.Time) ([]FreeGame, error) {
 	var list []gamerPowerGiveaway
@@ -462,11 +473,16 @@ func parseGamerPower(list []gamerPowerGiveaway, now time.Time) []FreeGame {
 		if strings.EqualFold(worth, "N/A") || worth == "$0.00" {
 			worth = ""
 		}
+		desc := g.Description
+		if keyGiveawayRe.MatchString(g.Title) {
+			// Keys handed out by a partner site: limited, gone when they run out.
+			desc = "🔑 *Раздача ключей у партнёра — количество ограничено. / Partner key giveaway — limited keys.*\n" + desc
+		}
 		out = append(out, FreeGame{
 			Key:         "gp:" + strconv.Itoa(g.ID),
 			Store:       storeSteam,
-			Title:       strings.TrimSpace(giveawaySuffixRe.ReplaceAllString(g.Title, "")),
-			Description: g.Description,
+			Title:       cleanGiveawayTitle(g.Title),
+			Description: desc,
 			URL:         link,
 			Image:       g.Image,
 			WorthText:   worth,
