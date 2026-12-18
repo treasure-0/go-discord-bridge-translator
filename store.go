@@ -21,7 +21,8 @@ type Record struct {
 	SourceText    string   `json:"source_text"` // short snippets for reply quotes
 	TargetText    string   `json:"target_text"`
 	ContentHash   string   `json:"content_hash"`
-	LocalID       string   `json:"local_id,omitempty"` // bot's local-language copy in the source channel // detects real text edits vs embed updates
+	LocalID       string   `json:"local_id,omitempty"` // bot's local-language copy in the source channel
+	Links         []string `json:"links,omitempty"`    // attachment/sticker links appended to the translation // detects real text edits vs embed updates
 }
 
 // Store is a small persistent map of message pairs. A chat bridge only needs

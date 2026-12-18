@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -231,15 +232,18 @@ func (n *Notifier) SendFile(caption, name, content string) error {
 		return fmt.Errorf("no ALERT_CHANNEL_ID or ALERT_USER_ID configured")
 	}
 	var targets []string
+	var lastErr error
 	if n.channelID != "" {
 		targets = append(targets, n.channelID)
 	}
 	if n.userID != "" {
 		if dm, err := n.s.UserChannelCreate(n.userID); err == nil {
 			targets = append(targets, dm.ID)
+		} else {
+			lastErr = fmt.Errorf("open DM: %w", err)
 		}
 	}
-	var lastErr error
+	delivered := 0
 	for _, ch := range targets {
 		_, err := n.s.ChannelMessageSendComplex(ch, &discordgo.MessageSend{
 			Content: caption,
@@ -251,7 +255,17 @@ func (n *Notifier) SendFile(caption, name, content string) error {
 		})
 		if err != nil {
 			lastErr = err
+			continue
 		}
+		delivered++
+	}
+	// The report counts as sent if it reached at least one place; otherwise the
+	// caller keeps the period open and retries instead of losing the report.
+	if delivered > 0 {
+		return nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no delivery target")
 	}
 	return lastErr
 }

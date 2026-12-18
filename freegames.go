@@ -57,6 +57,7 @@ type FreeGames struct {
 
 	mu     sync.Mutex
 	posted map[string]time.Time // giveaway key -> giveaway end (or post time if unknown)
+	dirty  bool                 // posted changed and isn't on disk yet
 }
 
 func NewFreeGames(s *discordgo.Session, cfg FreeGamesConfig, dataDir string) (*FreeGames, error) {
@@ -120,12 +121,16 @@ func (f *FreeGames) check(ctx context.Context) {
 	if len(fresh) == 0 {
 		return
 	}
-	if err := f.post(fresh, upcoming); err != nil {
+	sent, err := f.post(fresh, upcoming)
+	if err != nil {
 		recordError("публикация бесплатных игр в канал %s: %v", f.cfg.ChannelID, err)
-		return
 	}
-	f.markPosted(fresh, now)
-	ops.Add("freegames", "posted", int64(len(fresh)))
+	// Remember what was delivered even if a later batch failed, so it isn't reposted.
+	if len(sent) > 0 {
+		f.markPosted(sent, now)
+		ops.Add("freegames", "posted", int64(len(sent)))
+	}
+	f.save()
 }
 
 func (f *FreeGames) unposted(games []FreeGame) []FreeGame {
@@ -157,12 +162,35 @@ func (f *FreeGames) markPosted(games []FreeGame, now time.Time) {
 			delete(f.posted, k)
 		}
 	}
-	raw, _ := json.Marshal(f.posted)
+	f.dirty = true
 	f.mu.Unlock()
-	tmp := f.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
-		_ = os.Rename(tmp, f.path)
+}
+
+// save writes the posted-giveaway list. On failure it is reported and retried
+// on the next check; the in-memory list still prevents reposts until a restart.
+func (f *FreeGames) save() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.dirty {
+		return
 	}
+	if err := writeFileAtomic(f.path, f.posted); err != nil {
+		recordError("не удалось сохранить список объявленных игр (%s): %v — после перезапуска раздачи могут повториться", f.path, err)
+		return
+	}
+	f.dirty = false
+}
+
+func writeFileAtomic(path string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // ---------------------------------------------------------------------------
@@ -171,7 +199,9 @@ func (f *FreeGames) markPosted(games []FreeGame, now time.Time) {
 
 const maxEmbeds = 10 // Discord's limit per message
 
-func (f *FreeGames) post(games []FreeGame, upcoming []FreeGame) error {
+// post sends the games in batches of up to 10 embeds and returns the games
+// whose batches were delivered.
+func (f *FreeGames) post(games []FreeGame, upcoming []FreeGame) (sent []FreeGame, err error) {
 	sort.SliceStable(games, func(i, j int) bool { return games[i].Store < games[j].Store })
 	for len(games) > 0 {
 		n := min(len(games), maxEmbeds)
@@ -197,10 +227,11 @@ func (f *FreeGames) post(games []FreeGame, upcoming []FreeGame) error {
 			},
 		})
 		if err != nil {
-			return err
+			return sent, err
 		}
+		sent = append(sent, batch...)
 	}
-	return nil
+	return sent, nil
 }
 
 func freeGamesHeadline(games []FreeGame) string {
@@ -435,15 +466,18 @@ type gamerPowerGiveaway struct {
 
 var (
 	platformTagRe    = regexp.MustCompile(`(?i)\s*\((steam|pc|steam key)\)`)
-	giveawaySuffixRe = regexp.MustCompile(`(?i)\s*\b(key\s+)?(giveaway|free)\s*$`)
+	giveawaySuffixRe = regexp.MustCompile(`(?i)\s+(key\s+)?giveaway\s*$`) // GamerPower's own suffix only
 	keyGiveawayRe    = regexp.MustCompile(`(?i)\bkey\s+giveaway\b|\(steam key\)`)
 )
 
 // cleanGiveawayTitle turns "Breathedge (Steam) Key Giveaway" into "Breathedge".
 func cleanGiveawayTitle(t string) string {
-	t = platformTagRe.ReplaceAllString(t, "")
-	t = giveawaySuffixRe.ReplaceAllString(t, "")
-	return strings.TrimSpace(t)
+	clean := platformTagRe.ReplaceAllString(t, "")
+	clean = strings.TrimSpace(giveawaySuffixRe.ReplaceAllString(clean, ""))
+	if clean == "" { // never leave a game without a name
+		return strings.TrimSpace(t)
+	}
+	return clean
 }
 
 func (f *FreeGames) fetchSteam(ctx context.Context, now time.Time) ([]FreeGame, error) {

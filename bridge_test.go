@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -615,5 +616,219 @@ func TestFreeGamesCheckPostsOnceWithEveryone(t *testing.T) {
 	f2.check(context.Background())
 	if len(posts) != 1 {
 		t.Fatal("restart must not repost")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for the Graphify review of PR #1
+// ---------------------------------------------------------------------------
+
+// fakeDiscord points discordgo's REST endpoints at a test server.
+func fakeDiscord(t *testing.T, h http.HandlerFunc) *discordgo.Session {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	oldC, oldW, oldU := discordgo.EndpointChannels, discordgo.EndpointWebhooks, discordgo.EndpointUsers
+	discordgo.EndpointChannels = srv.URL + "/channels/"
+	discordgo.EndpointWebhooks = srv.URL + "/webhooks/"
+	discordgo.EndpointUsers = srv.URL + "/users/"
+	t.Cleanup(func() {
+		srv.Close()
+		discordgo.EndpointChannels, discordgo.EndpointWebhooks, discordgo.EndpointUsers = oldC, oldW, oldU
+	})
+	s, _ := discordgo.New("Bot x")
+	s.ShouldRetryOnRateLimit = false
+	return s
+}
+
+func TestEditKeepsAttachmentAndStickerLinks(t *testing.T) {
+	var edited []string
+	s := fakeDiscord(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		if c, ok := body["content"].(string); ok {
+			edited = append(edited, c)
+		}
+		w.Write([]byte(`{"id":"200"}`))
+	})
+	st, _ := OpenStore(filepath.Join(t.TempDir(), "m.json"))
+	st.Put(Record{SourceID: "100", SourceChannel: "ru", TargetChannel: "int", TargetIDs: []string{"200"}, WebhookID: "wh",
+		ContentHash: contentHash("старый текст"), Links: []string{"https://cdn.example/big.mp4", "https://media.discordapp.net/stickers/1.png?size=160"}})
+	b := &Bridge{s: s, store: st, tr: NewFallback(&fakeTr{name: "t", out: "new caption"}), ctx: context.Background(),
+		routes: map[string]Route{"ru": {Target: "int", Lang: LangEN, Local: LangRU}},
+		hooks:  map[string]*discordgo.Webhook{"int": {ID: "wh", Token: "tok"}}}
+	b.edit(&discordgo.Message{ID: "100", ChannelID: "ru", Content: "новая подпись", Author: &discordgo.User{ID: "u"}})
+	if len(edited) != 1 || !strings.Contains(edited[0], "new caption") || !strings.Contains(edited[0], "big.mp4") || !strings.Contains(edited[0], "stickers/1.png") {
+		t.Fatalf("edited content lost links: %q", edited)
+	}
+}
+
+func TestWebhookLookupDoesNotBlockOtherChannels(t *testing.T) {
+	release := make(chan struct{})
+	s := fakeDiscord(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/channels/slow/") {
+			<-release // a hung Discord call for one channel
+		}
+		w.Write([]byte(`[{"id":"w1","name":"Bridge-Translator","token":"t"}]`))
+	})
+	defer close(release)
+	b := &Bridge{s: s, hooks: map[string]*discordgo.Webhook{}}
+	go b.webhook("slow")
+	time.Sleep(100 * time.Millisecond) // let it take the cache path and start the slow call
+	done := make(chan error, 1)
+	go func() { _, err := b.webhook("fast"); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("webhook lookup for one channel blocked another channel")
+	}
+}
+
+func TestFreeGamesPartialBatchIsNotReposted(t *testing.T) {
+	posts := 0
+	s := fakeDiscord(t, func(w http.ResponseWriter, r *http.Request) {
+		posts++
+		if posts == 2 { // second batch of the first check fails
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(`{"message":"boom","code":0}`))
+			return
+		}
+		w.Write([]byte(`{"id":"1"}`))
+	})
+	ops, _ = OpenOps(filepath.Join(t.TempDir(), "ops.json"))
+	defer func() { ops = nil }()
+	f, _ := NewFreeGames(s, FreeGamesConfig{ChannelID: "c", Interval: time.Hour}, t.TempDir())
+	var games []FreeGame
+	for i := 0; i < 12; i++ {
+		games = append(games, FreeGame{Key: fmt.Sprintf("k%d", i), Store: storeSteam, Title: fmt.Sprintf("G%d", i)})
+	}
+	sent, err := f.post(f.unposted(games), nil)
+	if err == nil || len(sent) != 10 {
+		t.Fatalf("expected 10 delivered and an error, got %d %v", len(sent), err)
+	}
+	f.markPosted(sent, time.Now())
+	if left := f.unposted(games); len(left) != 2 {
+		t.Fatalf("only the 2 undelivered games should remain, got %d", len(left))
+	}
+}
+
+func TestCleanGiveawayTitleKeepsRealWords(t *testing.T) {
+	for in, want := range map[string]string{
+		"Feel Free":                       "Feel Free",
+		"Free":                            "Free",
+		"Feel Free (Steam) Giveaway":      "Feel Free",
+		"Giveaway":                        "Giveaway",
+		"Breathedge (Steam) Key Giveaway": "Breathedge",
+	} {
+		if got := cleanGiveawayTitle(in); got != want {
+			t.Errorf("cleanGiveawayTitle(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestFreeGamesSaveFailureIsReportedAndRetried(t *testing.T) {
+	ops, _ = OpenOps(filepath.Join(t.TempDir(), "ops.json"))
+	defer func() { ops = nil }()
+	f, _ := NewFreeGames(nil, FreeGamesConfig{ChannelID: "c", Interval: time.Hour}, t.TempDir())
+	f.path = filepath.Join(t.TempDir(), "missing-dir", "freegames.json") // unwritable
+	f.markPosted([]FreeGame{{Key: "k1"}}, time.Now())
+	f.save()
+	if !f.dirty {
+		t.Fatal("a failed save must stay pending for a retry")
+	}
+	errs := 0
+	for _, e := range ops.EventsBetween(time.Now().Add(-time.Minute), time.Now().Add(time.Minute)) {
+		if e.Kind == EvError && strings.Contains(e.Text, "объявленных игр") {
+			errs++
+		}
+	}
+	if errs != 1 {
+		t.Fatalf("save failure must be journaled, got %d errors", errs)
+	}
+	f.path = filepath.Join(t.TempDir(), "freegames.json")
+	f.save()
+	if f.dirty {
+		t.Fatal("retry should succeed")
+	}
+}
+
+func TestDeepLWithoutDetectedLanguageFallsBack(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"translations":[{"detected_source_language":"","text":"Привет"}]}`))
+	}))
+	defer srv.Close()
+	d := NewDeepL("k:fx")
+	d.endpoint = srv.URL
+	if _, err := d.Translate(context.Background(), "Hello", "", LangRU); err == nil {
+		t.Fatal("missing detected language must be an error so the chain can fall back")
+	}
+}
+
+func TestEmptyLLMTranslationNeverPostsJSON(t *testing.T) {
+	m := mask("gg")
+	res, err := finishLLM(parseLLM(`{"lang":"en","langs":["en"],"trivial":true,"translation":""}`), m)
+	if err != nil || res.Text != "gg" || !res.Trivial {
+		t.Fatalf("trivial empty translation: %+v %v", res, err)
+	}
+	if _, err := finishLLM(parseLLM(`{"lang":"de","langs":["de"],"trivial":false,"translation":""}`), mask("Hallo Leute")); err == nil {
+		t.Fatal("non-trivial empty translation must be an error")
+	}
+	if res := parseLLM(`{"lang":"en","translation":""}`); strings.Contains(res.Text, "{") {
+		t.Fatalf("raw JSON leaked into the text: %q", res.Text)
+	}
+}
+
+type labeledTr struct {
+	fakeTr
+	label string
+}
+
+func (l *labeledTr) Label() string { return l.label }
+
+func TestCooldownIsPerModel(t *testing.T) {
+	a := &labeledTr{fakeTr{name: "gemini", err: errRateLimited}, "gemini(a)"}
+	b := &labeledTr{fakeTr{name: "gemini", out: "ok"}, "gemini(b)"}
+	f := NewFallback(a, b, &fakeTr{name: "last", out: "last"})
+	f.Translate(context.Background(), "x", "", LangEN) // puts model a on cooldown
+	out, err := f.Translate(context.Background(), "x", "", LangEN)
+	if err != nil || out.Text != "ok" || b.hits != 2 {
+		t.Fatalf("model b must not inherit model a's cooldown: %+v %v hits=%d", out, err, b.hits)
+	}
+}
+
+func TestUserTypedPlaceholderSurvives(t *testing.T) {
+	for _, in := range []string{`see <x i="0"/> here`, `see <x i="0"/> and https://example.com`} {
+		m := mask(in)
+		if got := m.restore(m.render(false), false); got != in {
+			t.Errorf("restore(%q) = %q", in, got)
+		}
+	}
+}
+
+func TestOpsFlushFailureKeepsDataPending(t *testing.T) {
+	o, _ := OpenOps(filepath.Join(t.TempDir(), "missing", "ops.json"))
+	o.Add("azure", "chars", 5)
+	if err := o.Flush(); err == nil {
+		t.Fatal("expected a write error")
+	}
+	if !o.dirty {
+		t.Fatal("unsaved data must stay marked dirty")
+	}
+	o.path = filepath.Join(t.TempDir(), "ops.json")
+	if err := o.Flush(); err != nil || o.dirty {
+		t.Fatalf("retry: %v dirty=%v", err, o.dirty)
+	}
+}
+
+func TestReportNotMarkedSentWhenNothingDelivered(t *testing.T) {
+	s := fakeDiscord(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden) // DMs closed
+		w.Write([]byte(`{"message":"Cannot send messages to this user","code":50007}`))
+	})
+	n := NewNotifier(s, "user1", "") // DM only
+	if err := n.SendFile("c", "r.txt", "x"); err == nil {
+		t.Fatal("a report that reached nobody must not count as sent")
 	}
 }

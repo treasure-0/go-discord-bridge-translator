@@ -290,14 +290,19 @@ func (o *Ops) Flush() error {
 	raw, err := json.Marshal(o.state)
 	o.dirty = false
 	o.mu.Unlock()
+	if err == nil {
+		tmp := o.path + ".tmp"
+		if err = os.WriteFile(tmp, raw, 0o600); err == nil {
+			err = os.Rename(tmp, o.path)
+		}
+	}
 	if err != nil {
-		return err
+		// Keep the data marked unsaved so the next Flush retries it.
+		o.mu.Lock()
+		o.dirty = true
+		o.mu.Unlock()
 	}
-	tmp := o.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, o.path)
+	return err
 }
 
 // serverBootTime reads the kernel boot time (Linux); zero if unavailable.

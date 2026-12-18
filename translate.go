@@ -70,7 +70,7 @@ func (e *limitError) Is(target error) bool { return target == errRateLimited }
 
 // protectedRe matches fragments that must survive translation untouched:
 // code blocks, inline code, custom emoji, mentions, channels, timestamps, URLs.
-var protectedRe = regexp.MustCompile("```[\\s\\S]*?```|`[^`\\n]+`|<a?:\\w+:\\d+>|<@[!&]?\\d+>|<#\\d+>|<t:\\d+(?::[a-zA-Z])?>|https?://\\S+")
+var protectedRe = regexp.MustCompile("<x i=\"\\d+\"\\s*/>|```[\\s\\S]*?```|`[^`\\n]+`|<a?:\\w+:\\d+>|<@[!&]?\\d+>|<#\\d+>|<t:\\d+(?::[a-zA-Z])?>|https?://\\S+")
 
 var placeholderRe = regexp.MustCompile(`<x i="(\d+)"\s*/>`)
 
@@ -198,9 +198,11 @@ func parseLLM(out string) Result {
 		Trivial     bool     `json:"trivial"`
 		Translation string   `json:"translation"`
 	}
-	if err := json.Unmarshal([]byte(s), &r); err != nil || r.Translation == "" {
-		return Result{Text: strings.TrimSpace(out)}
+	if err := json.Unmarshal([]byte(s), &r); err != nil || (r.Translation == "" && r.Lang == "" && len(r.Langs) == 0) {
+		return Result{Text: strings.TrimSpace(out)} // the model ignored the format: the reply is the translation
 	}
+	// Valid JSON with an empty "translation" keeps Text empty (never the raw JSON);
+	// see finishLLM for what callers do with it.
 	res := Result{Text: strings.TrimSpace(r.Translation), Lang: normLang(r.Lang), Trivial: r.Trivial}
 	for _, l := range r.Langs {
 		if l = normLang(l); l != "" && l != "und" {
@@ -237,6 +239,20 @@ func leftoverWords(text string, to Lang) []string {
 		found = cyrillicWordRe.FindAllString(clean, -1)
 	}
 	return found
+}
+
+// finishLLM turns a parsed LLM reply into the final result: an empty
+// translation of filler ("gg") means "leave it as is", any other empty
+// translation is an error so the fallback chain tries the next provider.
+func finishLLM(res Result, m masked) (Result, error) {
+	if strings.TrimSpace(res.Text) == "" {
+		if !res.Trivial {
+			return Result{}, errors.New("empty translation")
+		}
+		res.Text = m.render(false)
+	}
+	res.Text = m.restore(res.Text, false)
+	return res, nil
 }
 
 // normLang turns "DE", "zh-Hans", "pt_BR" into "de", "zh", "pt".
@@ -303,9 +319,7 @@ func (g *Gemini) Translate(ctx context.Context, text, hint string, to Lang) (Res
 	if out == "" {
 		return Result{}, errors.New("gemini returned an empty response")
 	}
-	res := parseLLM(out)
-	res.Text = m.restore(res.Text, false)
-	return res, nil
+	return finishLLM(parseLLM(out), m)
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +388,11 @@ func (d *DeepL) Translate(ctx context.Context, text, hint string, to Lang) (Resu
 		return Result{}, fmt.Errorf("deepl: bad response: %s", strings.TrimSpace(string(data)))
 	}
 	tr := parsed.Translations[0]
+	if tr.DetectedSourceLanguage == "" {
+		// Without it the "already in the target language" check below would match
+		// everything and return the text untranslated.
+		return Result{}, errors.New("deepl: response without detected_source_language")
+	}
 	lang := normLang(tr.DetectedSourceLanguage)
 	// Already in the target language: keep the author's original wording.
 	if strings.HasPrefix(to.DeepL, tr.DetectedSourceLanguage) {
@@ -435,6 +454,15 @@ func NewFallback(chain ...Translator) *Fallback {
 	return &Fallback{chain: chain, timeout: 10 * time.Second, cooldown: time.Minute, skipUntil: map[string]time.Time{}}
 }
 
+// cooldownKey separates models of the same provider (two Gemini models have
+// separate quotas); usage metrics stay grouped by provider name.
+func cooldownKey(t Translator) string {
+	if l, ok := t.(interface{ Label() string }); ok {
+		return l.Label()
+	}
+	return t.Name()
+}
+
 func (f *Fallback) Name() string {
 	names := make([]string, len(f.chain))
 	for i, t := range f.chain {
@@ -456,8 +484,9 @@ func (f *Fallback) TranslateNamed(ctx context.Context, text, hint string, to Lan
 	var errs []error
 	for i, t := range f.chain {
 		last := i == len(f.chain)-1
+		key := cooldownKey(t)
 		f.mu.Lock()
-		skip := time.Now().Before(f.skipUntil[t.Name()])
+		skip := time.Now().Before(f.skipUntil[key])
 		f.mu.Unlock()
 		if skip && !last {
 			continue
@@ -480,7 +509,7 @@ func (f *Fallback) TranslateNamed(ctx context.Context, text, hint string, to Lan
 				cd = le.cooldown
 			}
 			f.mu.Lock()
-			f.skipUntil[t.Name()] = time.Now().Add(cd)
+			f.skipUntil[key] = time.Now().Add(cd)
 			f.mu.Unlock()
 			log.Printf("%s unavailable, skipping it for %s: %v", t.Name(), cd, err)
 			if f.OnLimit != nil {

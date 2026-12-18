@@ -228,6 +228,7 @@ func (b *Bridge) mirror(m *discordgo.Message) {
 		TargetText:    snippet(text, snippetLen),
 		ContentHash:   contentHash(m.Content),
 		LocalID:       b.postLocalCopy(m, content, res, route),
+		Links:         links,
 	})
 	ops.Add("bridge", "messages", 1)
 	switch provider {
@@ -344,7 +345,10 @@ func (b *Bridge) edit(m *discordgo.Message) {
 	route := b.routes[m.ChannelID]
 	res, _ := b.translate(m.Content, replyHint(m), route.Lang)
 	text := res.Text
-	chunks := splitMessage(rec.Prefix, text, discordLimit)
+	// Re-append the links for oversized attachments and stickers posted with the
+	// original, otherwise an edit would drop them from the mirrored copy.
+	body := strings.TrimSpace(strings.Join(append([]string{text}, rec.Links...), "\n"))
+	chunks := splitMessage(rec.Prefix, body, discordLimit)
 
 	// Keep the same number of messages: merge overflow into the last one,
 	// delete leftovers if the new text is shorter.
@@ -404,19 +408,36 @@ func (b *Bridge) remove(sourceID string) {
 // Webhooks
 // ---------------------------------------------------------------------------
 
+// The cache lock is never held across network calls, so a slow lookup for one
+// channel doesn't stall the others. Calls for the same target channel are already
+// serialized by its source channel's queue, so no duplicate webhooks get created.
 func (b *Bridge) webhook(channelID string) (*discordgo.Webhook, error) {
 	b.hooksMu.Lock()
-	defer b.hooksMu.Unlock()
-	if h, ok := b.hooks[channelID]; ok {
+	h, ok := b.hooks[channelID]
+	b.hooksMu.Unlock()
+	if ok {
 		return h, nil
 	}
+	h, err := b.lookupWebhook(channelID)
+	if err != nil {
+		return nil, err
+	}
+	b.hooksMu.Lock()
+	defer b.hooksMu.Unlock()
+	if cached, ok := b.hooks[channelID]; ok {
+		return cached, nil
+	}
+	b.hooks[channelID] = h
+	return h, nil
+}
+
+func (b *Bridge) lookupWebhook(channelID string) (*discordgo.Webhook, error) {
 	hooks, err := b.s.ChannelWebhooks(channelID)
 	if err != nil {
 		return nil, fmt.Errorf("list webhooks (does the bot have Manage Webhooks?): %w", err)
 	}
 	for _, h := range hooks {
 		if h.Name == bridgeHookName && h.Token != "" {
-			b.hooks[channelID] = h
 			return h, nil
 		}
 	}
@@ -426,7 +447,6 @@ func (b *Bridge) webhook(channelID string) (*discordgo.Webhook, error) {
 			"🚨 Не получается создать вебхук в канале <#"+channelID+">. Проверь, что у бота есть право Manage Webhooks.")
 		return nil, fmt.Errorf("create webhook: %w", err)
 	}
-	b.hooks[channelID] = h
 	return h, nil
 }
 

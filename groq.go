@@ -64,8 +64,7 @@ func (g *Groq) Translate(ctx context.Context, text, hint string, to Lang) (Resul
 			}
 		}
 	}
-	res.Text = m.restore(res.Text, false)
-	return res, nil
+	return finishLLM(res, m)
 }
 
 // chat sends one chat-completion request and returns the reply text.
