@@ -451,23 +451,25 @@ func epicImage(el epicElement) string {
 // ---------------------------------------------------------------------------
 
 type gamerPowerGiveaway struct {
-	ID          int    `json:"id"`
-	Title       string `json:"title"`
-	Worth       string `json:"worth"`
-	Image       string `json:"image"`
-	Description string `json:"description"`
-	OpenURL     string `json:"open_giveaway_url"`
-	PageURL     string `json:"gamerpower_url"`
-	Type        string `json:"type"`
-	Platforms   string `json:"platforms"`
-	EndDate     string `json:"end_date"`
-	Status      string `json:"status"`
+	ID           int    `json:"id"`
+	Title        string `json:"title"`
+	Worth        string `json:"worth"`
+	Image        string `json:"image"`
+	Description  string `json:"description"`
+	OpenURL      string `json:"open_giveaway_url"`
+	PageURL      string `json:"gamerpower_url"`
+	Type         string `json:"type"`
+	Platforms    string `json:"platforms"`
+	EndDate      string `json:"end_date"`
+	Status       string `json:"status"`
+	Instructions string `json:"instructions"`
 }
 
 var (
 	platformTagRe    = regexp.MustCompile(`(?i)\s*\((steam|pc|steam key)\)`)
 	giveawaySuffixRe = regexp.MustCompile(`(?i)\s+(key\s+)?giveaway\s*$`) // GamerPower's own suffix only
 	keyGiveawayRe    = regexp.MustCompile(`(?i)\bkey\s+giveaway\b|\(steam key\)`)
+	keyInstrRe       = regexp.MustCompile(`(?i)\b(keys?|redeem|activation code)\b`)
 )
 
 // cleanGiveawayTitle turns "Breathedge (Steam) Key Giveaway" into "Breathedge".
@@ -495,6 +497,11 @@ func parseGamerPower(list []gamerPowerGiveaway, now time.Time) []FreeGame {
 			!strings.Contains(strings.ToLower(g.Platforms), "steam") {
 			continue
 		}
+		// Partner key giveaways (sign up on a third-party site, limited keys) are
+		// skipped: only games that are simply free to claim on Steam are announced.
+		if keyGiveawayRe.MatchString(g.Title) || keyInstrRe.MatchString(g.Instructions) {
+			continue
+		}
 		end := parseGamerPowerDate(g.EndDate)
 		if !end.IsZero() && end.Before(now) {
 			continue
@@ -508,10 +515,6 @@ func parseGamerPower(list []gamerPowerGiveaway, now time.Time) []FreeGame {
 			worth = ""
 		}
 		desc := g.Description
-		if keyGiveawayRe.MatchString(g.Title) {
-			// Keys handed out by a partner site: limited, gone when they run out.
-			desc = "🔑 *Раздача ключей у партнёра — количество ограничено. / Partner key giveaway — limited keys.*\n" + desc
-		}
 		out = append(out, FreeGame{
 			Key:         "gp:" + strconv.Itoa(g.ID),
 			Store:       storeSteam,

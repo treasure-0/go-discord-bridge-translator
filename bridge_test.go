@@ -561,9 +561,15 @@ func TestParseGamerPower(t *testing.T) {
 			t.Errorf("cleanGiveawayTitle(%q) = %q, want %q", in, got, want)
 		}
 	}
-	keyed := parseGamerPower([]gamerPowerGiveaway{{ID: 1, Title: "Breathedge (Steam) Key Giveaway", Type: "Game", Platforms: "PC, Steam", Status: "Active"}}, time.Now())
-	if len(keyed) != 1 || !strings.Contains(keyed[0].Description, "ограничено") {
-		t.Fatalf("key giveaway note: %+v", keyed)
+	keyed := parseGamerPower([]gamerPowerGiveaway{
+		{ID: 1, Title: "Breathedge (Steam) Key Giveaway", Type: "Game", Platforms: "PC, Steam", Status: "Active"},
+		{ID: 2, Title: "Some Game (Steam) Giveaway", Type: "Game", Platforms: "PC, Steam", Status: "Active",
+			Instructions: "1. Sign up on the partner site\n2. Redeem your key on Steam"},
+		{ID: 3, Title: "Kept Game (Steam) Giveaway", Type: "Game", Platforms: "PC, Steam", Status: "Active",
+			Instructions: "Click Get Giveaway, then Add to Account on the Steam store page"},
+	}, time.Now())
+	if len(keyed) != 1 || keyed[0].Key != "gp:3" {
+		t.Fatalf("partner key giveaways must be skipped: %+v", keyed)
 	}
 }
 
@@ -830,5 +836,23 @@ func TestReportNotMarkedSentWhenNothingDelivered(t *testing.T) {
 	n := NewNotifier(s, "user1", "") // DM only
 	if err := n.SendFile("c", "r.txt", "x"); err == nil {
 		t.Fatal("a report that reached nobody must not count as sent")
+	}
+}
+
+func TestFixHomoglyphs(t *testing.T) {
+	for in, want := range map[string]string{
+		"hellо world":                 "hello world", // Cyrillic о
+		"xyйня какая-то":              "хуйня какая-то",
+		"Привeт":                      "Привет", // Latin e
+		"обычный текст and English":   "обычный текст and English",
+		"Fiшка":                       "Fiшка", // no clean conversion: untouched
+		"Wi-Fi роутер":                "Wi-Fi роутер",
+		"сo":                          "сo", // tie: untouched
+		"см <@123> https://xо.com/пр": "см <@123> https://xо.com/пр",
+		"iPhone 15 Pro":               "iPhone 15 Pro",
+	} {
+		if got := fixHomoglyphs(in); got != want {
+			t.Errorf("fixHomoglyphs(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

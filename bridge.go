@@ -265,6 +265,7 @@ func (b *Bridge) translate(text, hint string, to Lang) (Result, string) {
 	if !needsTranslation(text) {
 		return Result{Text: text}, "passthrough"
 	}
+	text = fixHomoglyphs(text)
 	var out Result
 	var provider string
 	var err error

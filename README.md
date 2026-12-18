@@ -21,7 +21,10 @@ so the conversation reads naturally on both sides.
 - **Free games announcer** — checks the Epic Games Store's free-games promotions and Steam giveaways
   ([GamerPower](https://www.gamerpower.com) API) every few hours and posts each new free-to-keep game once to a
   channel with `@everyone`: cover, original price, a link, and the end time in every reader's own time zone,
-  plus what Epic gives away next. Set `FREEGAMES_CHANNEL_ID` to enable.
+  plus what Epic gives away next. Partner key giveaways (sign up elsewhere, limited keys) are skipped.
+  Set `FREEGAMES_CHANNEL_ID` to enable.
+- **Mixed-script words** — words typed with Latin/Cyrillic look-alike letters (`hellо`, `xyйня`) are
+  normalized to one alphabet before translation; the original message is left untouched.
 - **Daily report** — every day at 09:00 (Europe/Berlin, configurable) the bot posts a `.txt` file with messages
   mirrored, characters/tokens per translator and remaining quotas, grouped errors, and crashes, restarts,
   server reboots and Discord disconnects (detected across restarts). Get one right now with
