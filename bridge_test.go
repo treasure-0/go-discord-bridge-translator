@@ -850,6 +850,8 @@ func TestFixHomoglyphs(t *testing.T) {
 		"сo":                          "сo", // tie: untouched
 		"см <@123> https://xо.com/пр": "см <@123> https://xо.com/пр",
 		"iPhone 15 Pro":               "iPhone 15 Pro",
+		"hell\u200bо":                 "hell\u200bo", // zero-width space inside the word
+		"xy\u00adйня":                 "ху\u00adйня", // soft hyphen
 	} {
 		if got := fixHomoglyphs(in); got != want {
 			t.Errorf("fixHomoglyphs(%q) = %q, want %q", in, got, want)

@@ -49,8 +49,10 @@ func fixHomoglyphWords(s string) string {
 			i++
 			continue
 		}
+		// Invisible format characters (zero-width space/joiner, soft hyphen) inside
+		// a word don't split it, otherwise "hell\u200bо" would escape the fix.
 		j := i
-		for j < len(rs) && unicode.IsLetter(rs[j]) {
+		for j < len(rs) && (unicode.IsLetter(rs[j]) || unicode.Is(unicode.Cf, rs[j])) {
 			j++
 		}
 		fixWord(rs[i:j])
@@ -77,6 +79,8 @@ func fixWord(w []rune) {
 			if _, ok := cyrToLat[r]; !ok {
 				toLat = false
 			}
+		case unicode.Is(unicode.Cf, r):
+			// invisible, belongs to neither script
 		default:
 			return // other scripts: leave the word alone
 		}
