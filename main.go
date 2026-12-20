@@ -41,6 +41,7 @@ type Config struct {
 
 	FreeGamesChannel  string        // channel for free-game announcements; empty = off
 	FreeGamesCountry  string        // Epic store country
+	FreeGamesCheck    []string      // countries checked for Epic region locks
 	FreeGamesInterval time.Duration // how often to check
 }
 
@@ -68,6 +69,7 @@ func loadConfig() Config {
 
 		FreeGamesChannel:  os.Getenv("FREEGAMES_CHANNEL_ID"),
 		FreeGamesCountry:  envOr("FREEGAMES_COUNTRY", "DE"),
+		FreeGamesCheck:    splitCountries(envOr("FREEGAMES_CHECK_COUNTRIES", "DE,AT,PL,UA,NL,FR,GB,US")),
 		FreeGamesInterval: envDuration("FREEGAMES_INTERVAL", 3*time.Hour),
 	}
 	if cfg.DiscordToken == "" || cfg.ChannelRU == "" || cfg.ChannelINT == "" {
@@ -207,6 +209,7 @@ func main() {
 	if cfg.FreeGamesChannel != "" {
 		fg, err := NewFreeGames(dg, FreeGamesConfig{
 			ChannelID: cfg.FreeGamesChannel, Country: cfg.FreeGamesCountry, Interval: cfg.FreeGamesInterval,
+			CheckCountries: cfg.FreeGamesCheck,
 		}, cfg.DataDir)
 		if err != nil {
 			log.Fatalf("free games: %v", err)
@@ -249,4 +252,16 @@ func main() {
 	_ = store.Flush()
 	ops.Stop()
 	_ = ops.Flush()
+}
+
+// splitCountries parses "DE, at,PL" into upper-case two-letter codes.
+func splitCountries(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		p = strings.ToUpper(strings.TrimSpace(p))
+		if len(p) == 2 {
+			out = append(out, p)
+		}
+	}
+	return out
 }

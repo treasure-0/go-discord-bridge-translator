@@ -881,3 +881,39 @@ func TestFetchEpicFallsBackToGlobalFeed(t *testing.T) {
 		t.Fatalf("global fallback: %+v %v", cur, err)
 	}
 }
+
+func TestEpicRegionLockListedInAnnouncement(t *testing.T) {
+	now := time.Now().UTC()
+	game := fmt.Sprintf(`{"id":"g1","title":"Graveyard Keeper","price":{"totalPrice":{"discountPrice":0,"originalPrice":1999}},
+		"promotions":{"promotionalOffers":[{"promotionalOffers":[{"startDate":%q,"endDate":%q,"discountSetting":{"discountPercentage":0}}]}]}}`,
+		now.Add(-time.Hour).Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("country") {
+		case "DE":
+			w.Write([]byte(`{"data":{"Catalog":{"searchStore":{"elements":[]}}}}`))
+		case "XX":
+			w.WriteHeader(http.StatusInternalServerError) // unknown: not listed
+		default:
+			fmt.Fprintf(w, `{"data":{"Catalog":{"searchStore":{"elements":[%s]}}}}`, game)
+		}
+	}))
+	defer srv.Close()
+	ops, _ = OpenOps(filepath.Join(t.TempDir(), "ops.json"))
+	defer func() { ops = nil }()
+	f, _ := NewFreeGames(nil, FreeGamesConfig{ChannelID: "c", Country: "DE", Interval: time.Hour,
+		CheckCountries: []string{"DE", "UA", "XX"}}, t.TempDir())
+	f.epicURL = srv.URL
+	cur, _, _ := f.fetchEpic(context.Background(), now)
+	f.markUnavailable(context.Background(), cur, now)
+	if len(cur) != 1 || len(cur[0].Unavailable) != 1 || cur[0].Unavailable[0] != "DE" {
+		t.Fatalf("unavailable: %+v", cur)
+	}
+	e := gameEmbed(cur[0])
+	last := e.Fields[len(e.Fields)-1]
+	if !strings.Contains(last.Name, "Недоступно") || last.Value != "🇩🇪 Германия" {
+		t.Fatalf("embed field: %+v", last)
+	}
+	if countryLabel("zz") != "🇿🇿 ZZ" {
+		t.Fatal(countryLabel("zz"))
+	}
+}

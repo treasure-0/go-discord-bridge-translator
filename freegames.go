@@ -39,13 +39,18 @@ type FreeGame struct {
 	Image       string
 	WorthText   string // original price, e.g. "€19.99"; "" if unknown
 	Start, End  time.Time
-	Source      string // attribution line for the embed
+	Source      string   // attribution line for the embed
+	EpicID      string   // Epic catalog element id
+	Unavailable []string // country codes where the giveaway isn't offered
 }
 
 type FreeGamesConfig struct {
 	ChannelID string
-	Country   string // Epic store country (prices, availability)
+	Country   string // Epic store country (prices)
 	Interval  time.Duration
+	// Countries checked for Epic region locks; the announcement lists those
+	// where the game can't be claimed.
+	CheckCountries []string
 }
 
 type FreeGames struct {
@@ -122,6 +127,7 @@ func (f *FreeGames) check(ctx context.Context) {
 	if len(fresh) == 0 {
 		return
 	}
+	f.markUnavailable(ctx, fresh, now)
 	sent, err := f.post(fresh, upcoming)
 	if err != nil {
 		recordError("публикация бесплатных игр в канал %s: %v", f.cfg.ChannelID, err)
@@ -132,6 +138,58 @@ func (f *FreeGames) check(ctx context.Context) {
 		ops.Add("freegames", "posted", int64(len(sent)))
 	}
 	f.save()
+}
+
+// markUnavailable fills Unavailable for new Epic games: a country's feed that
+// loads fine but lacks the game's active free offer means the giveaway is
+// region-locked there. Countries whose feed fails to load are not listed.
+func (f *FreeGames) markUnavailable(ctx context.Context, games []FreeGame, now time.Time) {
+	hasEpic := false
+	for _, g := range games {
+		hasEpic = hasEpic || (g.Store == storeEpic && g.EpicID != "")
+	}
+	if !hasEpic {
+		return
+	}
+	for _, cc := range f.cfg.CheckCountries {
+		q := url.Values{"locale": {"en-US"}, "country": {cc}, "allowCountries": {cc}}
+		var resp epicResponse
+		if err := f.getJSON(ctx, f.epicURL+"?"+q.Encode(), &resp); err != nil {
+			log.Printf("free games: Epic feed for %s: %v", cc, err)
+			continue
+		}
+		offered := map[string]bool{}
+		cur, _ := parseEpic(resp, now)
+		for _, g := range cur {
+			offered[g.EpicID] = true
+		}
+		for i := range games {
+			if games[i].Store == storeEpic && games[i].EpicID != "" && !offered[games[i].EpicID] {
+				games[i].Unavailable = append(games[i].Unavailable, cc)
+			}
+		}
+	}
+}
+
+// countryLabel renders "🇩🇪 Германия" for a two-letter code.
+func countryLabel(cc string) string {
+	cc = strings.ToUpper(cc)
+	flag := ""
+	if len(cc) == 2 && cc[0] >= 'A' && cc[0] <= 'Z' && cc[1] >= 'A' && cc[1] <= 'Z' {
+		flag = string([]rune{rune(cc[0]) - 'A' + 0x1F1E6, rune(cc[1]) - 'A' + 0x1F1E6}) + " "
+	}
+	if name, ok := countryNames[cc]; ok {
+		return flag + name
+	}
+	return flag + cc
+}
+
+var countryNames = map[string]string{
+	"DE": "Германия", "AT": "Австрия", "CH": "Швейцария", "NL": "Нидерланды", "BE": "Бельгия",
+	"PL": "Польша", "UA": "Украина", "CZ": "Чехия", "FR": "Франция", "ES": "Испания", "IT": "Италия",
+	"GB": "Великобритания", "US": "США", "CA": "Канада", "TR": "Турция", "KZ": "Казахстан",
+	"LT": "Литва", "LV": "Латвия", "EE": "Эстония", "GE": "Грузия", "MD": "Молдова", "RO": "Румыния",
+	"SE": "Швеция", "NO": "Норвегия", "FI": "Финляндия", "DK": "Дания", "PT": "Португалия", "IE": "Ирландия",
 }
 
 func (f *FreeGames) unposted(games []FreeGame) []FreeGame {
@@ -265,6 +323,14 @@ func gameEmbed(g FreeGame) *discordgo.MessageEmbed {
 		until = fmt.Sprintf("<t:%d:f> (<t:%d:R>)", g.End.Unix(), g.End.Unix()) // shown in each reader's time zone
 	}
 	fields = append(fields, &discordgo.MessageEmbedField{Name: "Забрать до / Claim until", Value: until})
+	if len(g.Unavailable) > 0 {
+		names := make([]string, len(g.Unavailable))
+		for i, cc := range g.Unavailable {
+			names[i] = countryLabel(cc)
+		}
+		fields = append(fields, &discordgo.MessageEmbedField{
+			Name: "⚠️ Недоступно в / Not available in", Value: strings.Join(names, ", ")})
+	}
 	desc := truncate(strings.TrimSpace(g.Description), 300)
 	if g.Source != "" {
 		desc = strings.TrimSpace(desc + "\n\n-# " + g.Source)
@@ -399,6 +465,7 @@ func parseEpic(resp epicResponse, now time.Time) (current, upcoming []FreeGame) 
 			Description: el.Description,
 			URL:         epicLink(el),
 			Image:       epicImage(el),
+			EpicID:      el.ID,
 		}
 		if el.Price.TotalPrice.OriginalPrice > 0 {
 			g.WorthText = el.Price.TotalPrice.FmtPrice.OriginalPrice

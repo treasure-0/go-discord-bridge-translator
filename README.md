@@ -22,6 +22,7 @@ so the conversation reads naturally on both sides.
   ([GamerPower](https://www.gamerpower.com) API) every few hours and posts each new free-to-keep game once to a
   channel with `@everyone`: cover, original price, a link, and the end time in every reader's own time zone,
   plus what Epic gives away next. Partner key giveaways (sign up elsewhere, limited keys) are skipped.
+  Epic region locks are checked for `FREEGAMES_CHECK_COUNTRIES` and listed as "⚠️ Not available in …".
   Set `FREEGAMES_CHANNEL_ID` to enable.
 - **Mixed-script words** — words typed with Latin/Cyrillic look-alike letters (`hellо`, `xyйня`) are
   normalized to one alphabet before translation; the original message is left untouched.
