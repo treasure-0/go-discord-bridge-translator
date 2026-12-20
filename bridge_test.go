@@ -858,3 +858,26 @@ func TestFixHomoglyphs(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchEpicFallsBackToGlobalFeed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("country") != "" { // country feed broken: empty list
+			w.Write([]byte(`{"data":{"Catalog":{"searchStore":{"elements":[]}}}}`))
+			return
+		}
+		now := time.Now().UTC()
+		fmt.Fprintf(w, `{"data":{"Catalog":{"searchStore":{"elements":[{"id":"g1","title":"Graveyard Keeper",
+			"price":{"totalPrice":{"discountPrice":0,"originalPrice":1999}},
+			"promotions":{"promotionalOffers":[{"promotionalOffers":[{"startDate":%q,"endDate":%q,"discountSetting":{"discountPercentage":0}}]}]}}]}}}}`,
+			now.Add(-time.Hour).Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339))
+	}))
+	defer srv.Close()
+	ops, _ = OpenOps(filepath.Join(t.TempDir(), "ops.json"))
+	defer func() { ops = nil }()
+	f, _ := NewFreeGames(nil, FreeGamesConfig{ChannelID: "c", Country: "DE", Interval: time.Hour}, t.TempDir())
+	f.epicURL = srv.URL
+	cur, _, err := f.fetchEpic(context.Background(), time.Now())
+	if err != nil || len(cur) != 1 || cur[0].Title != "Graveyard Keeper" || cur[0].Key[:8] != "epic:g1:" {
+		t.Fatalf("global fallback: %+v %v", cur, err)
+	}
+}

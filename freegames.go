@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -367,6 +368,18 @@ func (f *FreeGames) fetchEpic(ctx context.Context, now time.Time) (current, upco
 	var resp epicResponse
 	if err := f.getJSON(ctx, f.epicURL+"?"+q.Encode(), &resp); err != nil {
 		return nil, nil, err
+	}
+	// The country-filtered feed sometimes comes back empty for days (seen for DE
+	// during the 2026 holiday giveaways) while the global one is fine. The game
+	// IDs are the same, so falling back can't cause reposts.
+	if len(resp.Data.Catalog.SearchStore.Elements) == 0 {
+		var global epicResponse
+		if err := f.getJSON(ctx, f.epicURL+"?locale=en-US", &global); err == nil &&
+			len(global.Data.Catalog.SearchStore.Elements) > 0 {
+			log.Printf("free games: Epic feed for %s is empty, using the global feed", f.cfg.Country)
+			ops.Add("freegames", "epic_global_fallback", 1)
+			resp = global
+		}
 	}
 	current, upcoming = parseEpic(resp, now)
 	return current, upcoming, nil
